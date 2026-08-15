@@ -1,0 +1,31 @@
+name: Mirror all GitHub repositories to Gitee
+
+on:
+  schedule:
+    # Avoid the busiest minute at the top of the hour.
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-gitee-account-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    steps:
+      - name: Check out the controller
+        uses: actions/checkout@v4
+
+      - name: Mirror repositories
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_USERNAME: ${{ secrets.GITEE_USERNAME }}
+          GITEE_OWNER: ${{ secrets.GITEE_OWNER }}
+        run: node scripts/mirror.mjs

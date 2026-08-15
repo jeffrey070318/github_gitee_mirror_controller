@@ -1,0 +1,217 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+
+const requiredVariables = [
+  "GH_PAT",
+  "GITEE_TOKEN",
+  "GITEE_USERNAME",
+  "GITEE_OWNER",
+];
+
+for (const variable of requiredVariables) {
+  if (!process.env[variable]) {
+    throw new Error(`Missing required secret: ${variable}`);
+  }
+}
+
+const githubToken = process.env.GH_PAT;
+const giteeToken = process.env.GITEE_TOKEN;
+const giteeUsername = process.env.GITEE_USERNAME;
+const giteeOwner = process.env.GITEE_OWNER;
+
+const githubAuthorization = basicAuthorization("x-access-token", githubToken);
+const giteeAuthorization = basicAuthorization(giteeUsername, giteeToken);
+
+function basicAuthorization(username, password) {
+  return `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
+}
+
+function runGit(args, { cwd, authorization, capture = false } = {}) {
+  const gitArgs = authorization
+    ? ["-c", `http.extraHeader=Authorization: ${authorization}`, ...args]
+    : args;
+
+  const result = spawnSync("git", gitArgs, {
+    cwd,
+    encoding: "utf8",
+    stdio: capture ? ["ignore", "pipe", "pipe"] : ["ignore", "inherit", "pipe"],
+  });
+
+  if (result.status !== 0) {
+    const detail = result.stderr?.trim();
+    throw new Error(detail || `git exited with status ${result.status}`);
+  }
+
+  return result.stdout ?? "";
+}
+
+async function githubRequest(url) {
+  const response = await fetch(url, {
+    headers: {
+      Accept: "application/vnd.github+json",
+      Authorization: `Bearer ${githubToken}`,
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+  });
+
+  if (!response.ok) {
+    throw new Error(`GitHub API returned ${response.status}: ${await response.text()}`);
+  }
+
+  return response.json();
+}
+
+async function listGithubRepositories() {
+  const repositories = [];
+
+  for (let page = 1; ; page += 1) {
+    const url = new URL("https://api.github.com/user/repos");
+    url.searchParams.set("affiliation", "owner");
+    url.searchParams.set("visibility", "all");
+    url.searchParams.set("sort", "full_name");
+    url.searchParams.set("direction", "asc");
+    url.searchParams.set("per_page", "100");
+    url.searchParams.set("page", String(page));
+
+    const batch = await githubRequest(url);
+    repositories.push(...batch);
+
+    if (batch.length < 100) {
+      return repositories;
+    }
+  }
+}
+
+function giteeApiUrl(repositoryName) {
+  return `https://gitee.com/api/v5/repos/${encodeURIComponent(giteeOwner)}/${encodeURIComponent(repositoryName)}`;
+}
+
+async function ensureGiteeRepository(repository) {
+  const getUrl = new URL(giteeApiUrl(repository.name));
+  getUrl.searchParams.set("access_token", giteeToken);
+
+  const existing = await fetch(getUrl);
+  if (existing.ok) {
+    return false;
+  }
+
+  if (existing.status !== 404) {
+    throw new Error(`Gitee lookup returned ${existing.status}: ${await existing.text()}`);
+  }
+
+  const body = new URLSearchParams({
+    access_token: giteeToken,
+    name: repository.name,
+    description: (repository.description ?? "").slice(0, 255),
+    private: String(repository.private),
+    auto_init: "false",
+  });
+
+  const created = await fetch("https://gitee.com/api/v5/user/repos", {
+    method: "POST",
+    body,
+  });
+
+  if (!created.ok) {
+    throw new Error(`Gitee create returned ${created.status}: ${await created.text()}`);
+  }
+
+  return true;
+}
+
+function listRemoteRefs(url, authorization) {
+  return runGit(["ls-remote", "--heads", "--tags", url], {
+    authorization,
+    capture: true,
+  })
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .sort()
+    .join("\n");
+}
+
+async function updateDefaultBranch(repository) {
+  if (!repository.default_branch) {
+    return;
+  }
+
+  const body = new URLSearchParams({
+    access_token: giteeToken,
+    default_branch: repository.default_branch,
+  });
+
+  const response = await fetch(giteeApiUrl(repository.name), {
+    method: "PATCH",
+    body,
+  });
+
+  if (!response.ok) {
+    console.warn(`  Warning: could not set default branch (${response.status})`);
+  }
+}
+
+async function mirrorRepository(repository, rootDirectory) {
+  console.log(`\n[${repository.full_name}]`);
+
+  const created = await ensureGiteeRepository(repository);
+  if (created) {
+    console.log("  Created the Gitee repository");
+  }
+
+  const githubUrl = repository.clone_url;
+  const giteeUrl = `https://gitee.com/${giteeOwner}/${repository.name}.git`;
+  const githubRefs = listRemoteRefs(githubUrl, githubAuthorization);
+  const giteeRefs = listRemoteRefs(giteeUrl, giteeAuthorization);
+
+  if (githubRefs === giteeRefs) {
+    console.log("  Already up to date");
+    return;
+  }
+
+  const repositoryDirectory = join(rootDirectory, `${repository.id}.git`);
+  runGit(["clone", "--mirror", githubUrl, repositoryDirectory], {
+    authorization: githubAuthorization,
+  });
+
+  runGit(
+    [
+      "push",
+      "--prune",
+      giteeUrl,
+      "+refs/heads/*:refs/heads/*",
+      "+refs/tags/*:refs/tags/*",
+    ],
+    { cwd: repositoryDirectory, authorization: giteeAuthorization },
+  );
+
+  await updateDefaultBranch(repository);
+  console.log("  Synchronized branches and tags");
+}
+
+const repositories = await listGithubRepositories();
+const rootDirectory = await mkdtemp(join(tmpdir(), "github-gitee-mirror-"));
+const failures = [];
+
+console.log(`Found ${repositories.length} GitHub repositories owned by this account.`);
+
+try {
+  for (const repository of repositories) {
+    try {
+      await mirrorRepository(repository, rootDirectory);
+    } catch (error) {
+      failures.push(repository.full_name);
+      console.error(`  Failed: ${error.message}`);
+    }
+  }
+} finally {
+  await rm(rootDirectory, { recursive: true, force: true });
+}
+
+if (failures.length > 0) {
+  throw new Error(`Failed to mirror ${failures.length} repositories: ${failures.join(", ")}`);
+}
+
+console.log(`\nSuccessfully checked all ${repositories.length} repositories.`);
