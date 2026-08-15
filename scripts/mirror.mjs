@@ -30,9 +30,15 @@ function basicAuthorization(username, password) {
   return `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
 }
 
-function runGit(args, { cwd, authorization, capture = false } = {}) {
+function runGit(
+  args,
+  { cwd, authorization, authorizationUrl, capture = false } = {},
+) {
+  const authorizationKey = authorizationUrl
+    ? `http.${authorizationUrl}/.extraheader`
+    : "http.extraHeader";
   const gitArgs = authorization
-    ? ["-c", `http.extraHeader=Authorization: ${authorization}`, ...args]
+    ? ["-c", `${authorizationKey}=Authorization: ${authorization}`, ...args]
     : args;
 
   const result = spawnSync("git", gitArgs, {
@@ -147,9 +153,10 @@ async function ensureGiteeRepository(repository, giteeName) {
   return true;
 }
 
-function listRemoteRefs(url, authorization) {
+function listRemoteRefs(url, authorization, authorizationUrl) {
   return runGit(["ls-remote", "--heads", "--tags", url], {
     authorization,
+    authorizationUrl,
     capture: true,
   })
     .trim()
@@ -174,8 +181,16 @@ async function mirrorRepository(repository, rootDirectory) {
 
   const githubUrl = repository.clone_url;
   const giteeUrl = `https://gitee.com/${giteeOwner}/${giteeName}.git`;
-  const githubRefs = listRemoteRefs(githubUrl, githubAuthorization);
-  const giteeRefs = listRemoteRefs(giteeUrl, giteeAuthorization);
+  const githubRefs = listRemoteRefs(
+    githubUrl,
+    githubAuthorization,
+    "https://github.com",
+  );
+  const giteeRefs = listRemoteRefs(
+    giteeUrl,
+    giteeAuthorization,
+    "https://gitee.com",
+  );
 
   if (githubRefs === giteeRefs) {
     console.log("  Already up to date");
@@ -185,6 +200,7 @@ async function mirrorRepository(repository, rootDirectory) {
   const repositoryDirectory = join(rootDirectory, `${repository.id}.git`);
   runGit(["clone", "--mirror", githubUrl, repositoryDirectory], {
     authorization: githubAuthorization,
+    authorizationUrl: "https://github.com",
   });
 
   runGit(
@@ -195,7 +211,11 @@ async function mirrorRepository(repository, rootDirectory) {
       "+refs/heads/*:refs/heads/*",
       "+refs/tags/*:refs/tags/*",
     ],
-    { cwd: repositoryDirectory, authorization: giteeAuthorization },
+    {
+      cwd: repositoryDirectory,
+      authorization: giteeAuthorization,
+      authorizationUrl: "https://gitee.com",
+    },
   );
 
   console.log("  Synchronized branches and tags");
