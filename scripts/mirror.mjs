@@ -20,6 +20,8 @@ const githubToken = process.env.GH_PAT;
 const giteeToken = process.env.GITEE_TOKEN;
 const giteeUsername = process.env.GITEE_USERNAME;
 const giteeOwner = process.env.GITEE_OWNER;
+const gitCommandTimeoutMs = 90 * 60 * 1000;
+const apiTimeoutMs = 60 * 1000;
 
 const githubAuthorization = basicAuthorization("x-access-token", githubToken);
 const giteeAuthorization = basicAuthorization(giteeUsername, giteeToken);
@@ -36,8 +38,18 @@ function runGit(args, { cwd, authorization, capture = false } = {}) {
   const result = spawnSync("git", gitArgs, {
     cwd,
     encoding: "utf8",
+    timeout: gitCommandTimeoutMs,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
     stdio: capture ? ["ignore", "pipe", "pipe"] : ["ignore", "inherit", "pipe"],
   });
+
+  if (result.error?.code === "ETIMEDOUT") {
+    throw new Error("git command timed out after 90 minutes");
+  }
+
+  if (result.error) {
+    throw result.error;
+  }
 
   if (result.status !== 0) {
     const detail = result.stderr?.trim();
@@ -49,6 +61,7 @@ function runGit(args, { cwd, authorization, capture = false } = {}) {
 
 async function githubRequest(url) {
   const response = await fetch(url, {
+    signal: AbortSignal.timeout(apiTimeoutMs),
     headers: {
       Accept: "application/vnd.github+json",
       Authorization: `Bearer ${githubToken}`,
@@ -88,11 +101,23 @@ function giteeApiUrl(repositoryName) {
   return `https://gitee.com/api/v5/repos/${encodeURIComponent(giteeOwner)}/${encodeURIComponent(repositoryName)}`;
 }
 
-async function ensureGiteeRepository(repository) {
-  const getUrl = new URL(giteeApiUrl(repository.name));
+function giteeRepositoryName(githubName) {
+  let name = githubName.replace(/^[-_]+/, "repo-").replace(/[-_]+$/, "");
+
+  if (name.length < 2) {
+    name = `${name || "repo"}-mirror`;
+  }
+
+  return name;
+}
+
+async function ensureGiteeRepository(repository, giteeName) {
+  const getUrl = new URL(giteeApiUrl(giteeName));
   getUrl.searchParams.set("access_token", giteeToken);
 
-  const existing = await fetch(getUrl);
+  const existing = await fetch(getUrl, {
+    signal: AbortSignal.timeout(apiTimeoutMs),
+  });
   if (existing.ok) {
     return false;
   }
@@ -103,7 +128,7 @@ async function ensureGiteeRepository(repository) {
 
   const body = new URLSearchParams({
     access_token: giteeToken,
-    name: repository.name,
+    name: giteeName,
     description: (repository.description ?? "").slice(0, 255),
     private: String(repository.private),
     auto_init: "false",
@@ -112,6 +137,7 @@ async function ensureGiteeRepository(repository) {
   const created = await fetch("https://gitee.com/api/v5/user/repos", {
     method: "POST",
     body,
+    signal: AbortSignal.timeout(apiTimeoutMs),
   });
 
   if (!created.ok) {
@@ -133,36 +159,21 @@ function listRemoteRefs(url, authorization) {
     .join("\n");
 }
 
-async function updateDefaultBranch(repository) {
-  if (!repository.default_branch) {
-    return;
-  }
-
-  const body = new URLSearchParams({
-    access_token: giteeToken,
-    default_branch: repository.default_branch,
-  });
-
-  const response = await fetch(giteeApiUrl(repository.name), {
-    method: "PATCH",
-    body,
-  });
-
-  if (!response.ok) {
-    console.warn(`  Warning: could not set default branch (${response.status})`);
-  }
-}
-
 async function mirrorRepository(repository, rootDirectory) {
   console.log(`\n[${repository.full_name}]`);
 
-  const created = await ensureGiteeRepository(repository);
+  const giteeName = giteeRepositoryName(repository.name);
+  if (giteeName !== repository.name) {
+    console.log(`  Gitee name: ${giteeName}`);
+  }
+
+  const created = await ensureGiteeRepository(repository, giteeName);
   if (created) {
     console.log("  Created the Gitee repository");
   }
 
   const githubUrl = repository.clone_url;
-  const giteeUrl = `https://gitee.com/${giteeOwner}/${repository.name}.git`;
+  const giteeUrl = `https://gitee.com/${giteeOwner}/${giteeName}.git`;
   const githubRefs = listRemoteRefs(githubUrl, githubAuthorization);
   const giteeRefs = listRemoteRefs(giteeUrl, giteeAuthorization);
 
@@ -187,7 +198,6 @@ async function mirrorRepository(repository, rootDirectory) {
     { cwd: repositoryDirectory, authorization: giteeAuthorization },
   );
 
-  await updateDefaultBranch(repository);
   console.log("  Synchronized branches and tags");
 }
 
