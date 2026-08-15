@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Check out the controller
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - name: Mirror repositories
         env:

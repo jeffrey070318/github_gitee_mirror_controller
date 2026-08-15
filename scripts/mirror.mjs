@@ -153,10 +153,11 @@ async function ensureGiteeRepository(repository, giteeName) {
   return true;
 }
 
-function listRemoteRefs(url, authorization, authorizationUrl) {
+function listRemoteRefs(url, authorization, authorizationUrl, cwd) {
   return runGit(["ls-remote", "--heads", "--tags", url], {
     authorization,
     authorizationUrl,
+    cwd,
     capture: true,
   })
     .trim()
@@ -185,11 +186,13 @@ async function mirrorRepository(repository, rootDirectory) {
     githubUrl,
     githubAuthorization,
     "https://github.com",
+    rootDirectory,
   );
   const giteeRefs = listRemoteRefs(
     giteeUrl,
     giteeAuthorization,
     "https://gitee.com",
+    rootDirectory,
   );
 
   if (githubRefs === giteeRefs) {
@@ -201,6 +204,7 @@ async function mirrorRepository(repository, rootDirectory) {
   runGit(["clone", "--mirror", githubUrl, repositoryDirectory], {
     authorization: githubAuthorization,
     authorizationUrl: "https://github.com",
+    cwd: rootDirectory,
   });
 
   runGit(
